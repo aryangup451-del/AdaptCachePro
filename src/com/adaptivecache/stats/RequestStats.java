@@ -2,6 +2,7 @@ package com.adaptivecache.stats;
 
 import com.adaptivecache.classifier.TrafficClass;
 
+import java.util.Arrays;
 import java.util.EnumMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
@@ -12,9 +13,12 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 public final class RequestStats {
 
+    private static final int SAMPLE_WINDOW = 64;
+
     private final String key;
 
     private final AtomicLong requestCount = new AtomicLong();
+    private final long[] recentLatencies = new long[SAMPLE_WINDOW];
     private final AtomicLong hitCount = new AtomicLong();
     private final AtomicLong missCount = new AtomicLong();
     private final AtomicLong staleCount = new AtomicLong();
@@ -47,7 +51,9 @@ public final class RequestStats {
             }
             lastAccessTime = now;
         }
-        requestCount.incrementAndGet();
+        long seq = requestCount.incrementAndGet() - 1;
+        recentLatencies[(int) (seq & (SAMPLE_WINDOW - 1))] =
+                Math.max(0L, latencyMs);
         totalLatencyMs.addAndGet(latencyMs);
         responseSize = size;
         byClass.get(clazz).incrementAndGet();
@@ -131,5 +137,20 @@ public final class RequestStats {
             return 0.0;
         }
         return (double) totalInterArrivalMs.get() / (total - 1);
+    }
+
+    /** Rolling p95 latency (ms) over the most recent {@value #SAMPLE_WINDOW} requests. */
+    public long getP95LatencyMs() {
+        int count = (int) Math.min(SAMPLE_WINDOW, requestCount.get());
+        if (count == 0) {
+            return 0L;
+        }
+        long[] copy = new long[count];
+        for (int i = 0; i < count; i++) {
+            copy[i] = recentLatencies[i];
+        }
+        Arrays.sort(copy);
+        int idx = Math.min(count - 1, Math.max(0, (int) Math.ceil(0.95 * count) - 1));
+        return copy[idx];
     }
 }

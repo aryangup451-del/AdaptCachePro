@@ -4,6 +4,7 @@ import com.adaptivecache.classifier.TrafficClass;
 import com.adaptivecache.config.AdaptCacheConfig;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.EnumMap;
 import java.util.List;
@@ -20,8 +21,13 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 public final class RequestStatsRegistry {
 
+    private static final int LATENCY_WINDOW = 2048;
+
     private final Map<String, RequestStats> perKey =
             new ConcurrentHashMap<>();
+
+    private final long[] recentLatencies = new long[LATENCY_WINDOW];
+    private final AtomicLong latencySampleCount = new AtomicLong();
 
     private final AtomicLong totalRequests = new AtomicLong();
     private final AtomicLong totalHits = new AtomicLong();
@@ -65,6 +71,9 @@ public final class RequestStatsRegistry {
         }
         stats.record(outcome, clazz, latencyMs, size);
 
+        long sampleIdx = latencySampleCount.getAndIncrement();
+        recentLatencies[(int) (sampleIdx & (LATENCY_WINDOW - 1))] =
+                Math.max(0L, latencyMs);
         totalRequests.incrementAndGet();
         requestsByClass.get(clazz).incrementAndGet();
         switch (outcome) {
@@ -170,5 +179,34 @@ public final class RequestStatsRegistry {
             return 0.0;
         }
         return 1.0 - (double) totalOriginRoundTrips() / total;
+    }
+
+    /** Rolling latency percentile (quantile in (0, 1]) across the last 2048 requests. */
+    public long latencyPercentileMs(double quantile) {
+        int count = (int) Math.min(LATENCY_WINDOW, latencySampleCount.get());
+        if (count == 0) {
+            return 0L;
+        }
+        double clamped = Math.max(0.0, Math.min(1.0, quantile));
+        long[] copy = new long[count];
+        for (int i = 0; i < count; i++) {
+            copy[i] = recentLatencies[i];
+        }
+        Arrays.sort(copy);
+        int idx = Math.min(count - 1,
+                Math.max(0, (int) Math.ceil(clamped * count) - 1));
+        return copy[idx];
+    }
+
+    public long p50LatencyMs() {
+        return latencyPercentileMs(0.50);
+    }
+
+    public long p95LatencyMs() {
+        return latencyPercentileMs(0.95);
+    }
+
+    public long p99LatencyMs() {
+        return latencyPercentileMs(0.99);
     }
 }
