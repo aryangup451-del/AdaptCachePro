@@ -66,4 +66,19 @@ class ConsistentHashRingTest {
         assertTrue(ring.isEmpty());
         assertEquals(null, ring.ownerOf("k"));
     }
+
+    @Test
+    void removingUnknownNodeLeavesExistingOwnershipIntact() {
+        ConsistentHashRing ring = new ConsistentHashRing(
+                List.of("node-1", "node-2"), 64);
+        Map<String, String> before = new HashMap<>();
+        for (int i = 0; i < 500; i++) {
+            before.put("k-" + i, ring.ownerOf("k-" + i));
+        }
+        ring.removeNode("node-nonexistent");
+        assertEquals(2, ring.nodeCount());
+        for (int i = 0; i < 500; i++) {
+            assertEquals(before.get("k-" + i), ring.ownerOf("k-" + i));
+        }
+    }
 }
