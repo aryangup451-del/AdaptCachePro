@@ -47,7 +47,7 @@ revalidation, and a quantifiable cloud-cost model.
 | Adaptive policy | TTL 300s / 60s / 10s; SWR only for bursty keys; background refresh for hot keys |
 | Resilience | RFC 5861 `stale-while-revalidate` + `stale-if-error`; ETag / If-None-Match → 304 |
 | Chaos | Origin fault injection: latency, 5xx failure rate, connection drops (admin API) |
-| Telemetry | `/stats` (human), `/metrics` (Prometheus format), `/_health` |
+| Telemetry | `/stats` (human), `/_stats.json` (JSON API), `/metrics` (Prometheus format with rolling `p50`/`p95`/`p99` latency), `/_health` |
 | Cost model | Exact per-serve savings + deck's aggregate formula |
 | Workload | Zipfian popularity × Poisson arrivals synthetic client |
 | Zero runtime deps | 100% JDK standard library (JUnit/JMH jars are dev-time only) |
@@ -73,6 +73,7 @@ curl http://localhost:8080/hot/item-1      # second time: X-Cache: HIT
 
 # telemetry
 curl http://localhost:8080/stats
+curl http://localhost:8080/_stats.json
 curl http://localhost:8080/metrics
 ```
 

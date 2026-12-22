@@ -4,7 +4,8 @@
 FROM eclipse-temurin:21-jdk AS build
 WORKDIR /src
 COPY src ./src
-RUN javac --release 21 -d /out $(find src -name '*.java') \
+COPY test ./test
+RUN javac --release 21 -Xlint:all -d /out $(find src -name '*.java') \
     && echo "build ok" && ls /out/com/adaptivecache | head -3
 
 FROM eclipse-temurin:21-jre
