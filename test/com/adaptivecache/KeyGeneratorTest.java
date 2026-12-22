@@ -69,4 +69,32 @@ class KeyGeneratorTest {
         long h2 = KeyGenerator.generate("GET", "/hot/item-2").hash();
         assertNotEquals(h1, h2);
     }
+
+    @Test
+    void defaultPortsAreStrippedWhileCustomPortsRemainDistinct() {
+        var httpDefault = KeyGenerator.generate("GET", "http://Example.com:80/v1/items/");
+        var httpImplicit = KeyGenerator.generate("GET", "http://example.com/v1/items");
+        assertEquals(httpImplicit.canonical(), httpDefault.canonical());
+        assertEquals(httpImplicit.hash(), httpDefault.hash());
+
+        var httpsDefault = KeyGenerator.generate("GET", "https://Example.com:443/v1/items");
+        var httpsImplicit = KeyGenerator.generate("GET", "https://example.com/v1/items");
+        assertEquals(httpsImplicit.canonical(), httpsDefault.canonical());
+
+        var p8080 = KeyGenerator.generate("GET", "http://api.local:8080/v1/items");
+        var p9090 = KeyGenerator.generate("GET", "http://api.local:9090/v1/items");
+        assertNotEquals(p8080.canonical(), p9090.canonical());
+        assertNotEquals(p8080.hash(), p9090.hash());
+    }
+
+    @Test
+    void emptyQuerySegmentsAndBlankParamNamesAreDropped() {
+        var dirty = KeyGenerator.generate("GET", "/api/search?b=2&&a=1&=ignored&");
+        var clean = KeyGenerator.generate("GET", "/api/search?a=1&b=2");
+        assertEquals(clean.canonical(), dirty.canonical());
+        assertEquals(clean.hash(), dirty.hash());
+
+        var allBlank = KeyGenerator.generate("GET", "/api/search?&&=x");
+        assertEquals("GET /api/search", allBlank.canonical());
+    }
 }

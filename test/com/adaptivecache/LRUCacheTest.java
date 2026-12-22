@@ -166,4 +166,23 @@ class LRUCacheTest {
         cache.put("d", entry("d"));
         assertNotNull(cache.get("b"));
     }
+
+    @Test
+    void shrinkingActiveCapacityEagerlyEvictsExcessEntries() {
+        LRUCache cache = new LRUCache(6);
+        List<String> evicted = new ArrayList<>();
+        cache.addEvictionListener(e -> evicted.add(e.getKey()));
+
+        for (int i = 1; i <= 5; i++) {
+            cache.put("k" + i, entry("k" + i));
+        }
+        assertEquals(5, cache.size());
+
+        cache.setActiveCapacity(2);
+        assertEquals(2, cache.activeCapacity());
+        assertEquals(2, cache.size());
+        assertEquals(List.of("k1", "k2", "k3"), evicted);
+        assertNotNull(cache.get("k4"));
+        assertNotNull(cache.get("k5"));
+    }
 }
