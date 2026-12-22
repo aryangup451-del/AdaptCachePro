@@ -84,10 +84,18 @@ public final class LRUCache {
 
     /**
      * Logical capacity bound used by the eviction loop. The self-tuning
-     * controller moves this within [1, physical capacity].
+     * controller moves this within [1, physical capacity]; shrinking eagerly
+     * evicts excess resident entries and notifies eviction listeners.
      */
     public void setActiveCapacity(int activeCapacity) {
-        this.activeCapacity = Math.max(1, Math.min(capacity, activeCapacity));
+        int clamped = Math.max(1, Math.min(capacity, activeCapacity));
+        lock.writeLock().lock();
+        try {
+            this.activeCapacity = clamped;
+            evictOverLimit(clamped);
+        } finally {
+            lock.writeLock().unlock();
+        }
     }
 
     public int activeCapacity() {
@@ -141,26 +149,30 @@ public final class LRUCache {
             map.put(key, node);
 
             int limit = Math.max(1, activeCapacity);
-            while (map.size() > limit) {
-                CacheNode head = list.head();
-                if (head == null) {
-                    break;
-                }
-                CacheNode victim = evictionPolicy.selectVictim(head,
-                        AdaptCacheConfig.EVICTION_SCAN_LIMIT);
-                if (victim == null) {
-                    break;
-                }
-                list.remove(victim);
-                map.remove(victim.key);
-                admissionPolicy.onEvict(victim.entry);
-                for (EvictionListener l : evictionListeners) {
-                    l.onEvict(victim.entry);
-                }
-            }
+            evictOverLimit(limit);
             return true;
         } finally {
             lock.writeLock().unlock();
+        }
+    }
+
+    private void evictOverLimit(int limit) {
+        while (map.size() > limit) {
+            CacheNode head = list.head();
+            if (head == null) {
+                break;
+            }
+            CacheNode victim = evictionPolicy.selectVictim(head,
+                    AdaptCacheConfig.EVICTION_SCAN_LIMIT);
+            if (victim == null) {
+                break;
+            }
+            list.remove(victim);
+            map.remove(victim.key);
+            admissionPolicy.onEvict(victim.entry);
+            for (EvictionListener l : evictionListeners) {
+                l.onEvict(victim.entry);
+            }
         }
     }
 
