@@ -62,6 +62,8 @@ import java.util.concurrent.Executors;
  */
 public final class ProxyServer {
 
+    public static final String PEER_HOP_HEADER = "X-AdaptCache-Peer-Hop";
+
     private final int port;
     private final String originBaseUrl;
     private final long upstreamTimeoutMs;
@@ -375,7 +377,9 @@ public final class ProxyServer {
             }
 
             // ---- Miss: peer shard first, then origin ----
-            if (hashRing != null && entry == null) {
+            boolean peerForwarded = exchange.getRequestHeaders()
+                    .getFirst(PEER_HOP_HEADER) != null;
+            if (!peerForwarded && hashRing != null && entry == null) {
                 String owner = hashRing.ownerOf(key.canonical());
                 if (owner != null && !owner.equals(nodeId)
                         && forwardToPeer(exchange, key, owner, report,
@@ -446,6 +450,7 @@ public final class ProxyServer {
         try {
             HttpRequest.Builder builder = HttpRequest.newBuilder()
                     .uri(URI.create(peerBase + requestUri))
+                    .header(PEER_HOP_HEADER, nodeId)
                     .timeout(Duration.ofMillis(upstreamTimeoutMs));
             copyHeader(exchange, builder, "Accept");
             if ("HEAD".equals(method)) {
@@ -542,6 +547,7 @@ public final class ProxyServer {
                 long backendMs = (System.nanoTime() - startNanos) / 1_000_000;
                 CacheEntry fresh = new CacheEntry(key.canonical(),
                         key.hash(), body);
+                fresh.setRequestUri(requestUri);
                 fresh.setEtag(etag);
                 fresh.setContentType(contentType);
                 fresh.setBackendLatencyMs(backendMs);
@@ -573,8 +579,9 @@ public final class ProxyServer {
 
             // Origin returned an error status → stale-if-error fallback.
             stats.recordOriginError();
-            if (staleEntry != null) {
-                serveStaleOnError(exchange, staleEntry, report, policy, now);
+            long errNow = System.currentTimeMillis();
+            if (canServeStaleOnError(staleEntry, errNow)) {
+                serveStaleOnError(exchange, staleEntry, report, policy, errNow);
                 record(exchange, key, report, Outcome.STALE,
                         startNanos, staleEntry.getBody().length, true);
                 return;
@@ -584,9 +591,9 @@ public final class ProxyServer {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             stats.recordOriginError();
-            if (staleEntry != null) {
-                serveStaleOnError(exchange, staleEntry, report, policy,
-                        System.currentTimeMillis());
+            long errNow = System.currentTimeMillis();
+            if (canServeStaleOnError(staleEntry, errNow)) {
+                serveStaleOnError(exchange, staleEntry, report, policy, errNow);
                 record(exchange, key, report, Outcome.STALE,
                         startNanos, staleEntry.getBody().length, true);
             } else {
@@ -595,9 +602,9 @@ public final class ProxyServer {
         } catch (IOException e) {
             // Timeout / connection failure → stale-if-error fallback.
             stats.recordOriginError();
-            if (staleEntry != null) {
-                serveStaleOnError(exchange, staleEntry, report, policy,
-                        System.currentTimeMillis());
+            long errNow = System.currentTimeMillis();
+            if (canServeStaleOnError(staleEntry, errNow)) {
+                serveStaleOnError(exchange, staleEntry, report, policy, errNow);
                 record(exchange, key, report, Outcome.STALE,
                         startNanos, staleEntry.getBody().length, true);
             } else {
@@ -705,12 +712,19 @@ public final class ProxyServer {
                 revalidationExecutor);
     }
 
+    private static boolean canServeStaleOnError(CacheEntry staleEntry, long now) {
+        return staleEntry != null
+                && staleEntry.getStaleIfErrorMs() > 0
+                && now < staleEntry.getExpiresAt() + staleEntry.getStaleIfErrorMs();
+    }
+
     private void doRevalidation(String key, CacheEntry entry,
                                 CachePolicy policy) {
         long now = System.currentTimeMillis();
+        boolean refreshed = false;
         try {
             HttpRequest.Builder builder = HttpRequest.newBuilder()
-                    .uri(URI.create(originBaseUrl + entry.getKey()))
+                    .uri(URI.create(originBaseUrl + entry.resolveRequestUri()))
                     .timeout(Duration.ofMillis(upstreamTimeoutMs))
                     .GET();
             if (entry.getEtag() != null) {
@@ -729,22 +743,26 @@ public final class ProxyServer {
                         .firstValue("ETag").orElse(entry.getEtag()));
                 entry.setStoredAt(now);
                 entry.setRevalidatedAt(now);
+                refreshed = true;
             } else if (status == 304) {
                 entry.setStoredAt(now);
                 entry.setRevalidatedAt(now);
+                refreshed = true;
             } else {
                 stats.recordOriginError();
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             stats.recordOriginError();
-        } catch (IOException e) {
+        } catch (IllegalArgumentException | IOException e) {
             stats.recordOriginError();
         } finally {
             entry.setRevalidating(false);
-            entry.applyPolicy(policy.ttlMillis(), policy.swrMillis(),
-                    policyEngine.staleIfErrorSeconds() * 1000L,
-                    policy.trafficClass(), System.currentTimeMillis());
+            if (refreshed) {
+                entry.applyPolicy(policy.ttlMillis(), policy.swrMillis(),
+                        policyEngine.staleIfErrorSeconds() * 1000L,
+                        policy.trafficClass(), System.currentTimeMillis());
+            }
         }
     }
 
