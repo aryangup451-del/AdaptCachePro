@@ -221,6 +221,9 @@ public final class LRUCache {
     }
 
     private static void copyInto(CacheEntry target, CacheEntry source) {
+        if (source.getRequestUri() != null) {
+            target.setRequestUri(source.getRequestUri());
+        }
         target.setBody(source.getBody());
         target.setEtag(source.getEtag());
         target.setContentType(source.getContentType());
