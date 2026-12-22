@@ -80,6 +80,8 @@ public final class TelemetryEndpoints {
         return switch (path) {
             case "/_health" -> consume(exchange, health());
             case "/stats" -> consume(exchange, statsPage());
+            case "/_stats.json" -> consumeWithType(exchange,
+                    "application/json; charset=utf-8", statsJsonPage());
             case "/metrics" -> consume(exchange, metricsPage());
             default -> false;
         };
@@ -134,9 +136,14 @@ public final class TelemetryEndpoints {
 
     private static boolean consume(HttpExchange exchange, String body)
             throws IOException {
+        return consumeWithType(exchange, "text/plain; charset=utf-8", body);
+    }
+
+    private static boolean consumeWithType(HttpExchange exchange,
+                                           String contentType, String body)
+            throws IOException {
         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
-        exchange.getResponseHeaders().set(
-                "Content-Type", "text/plain; charset=utf-8");
+        exchange.getResponseHeaders().set("Content-Type", contentType);
         exchange.sendResponseHeaders(200, bytes.length);
         try (OutputStream os = exchange.getResponseBody()) {
             os.write(bytes);
@@ -183,6 +190,10 @@ public final class TelemetryEndpoints {
                 .append('\n');
         sb.append("Tracked keys            : ").append(classifier.trackedKeys())
                 .append('\n');
+        sb.append("Latency p50 / p95 / p99 : ")
+                .append(stats.p50LatencyMs()).append(" / ")
+                .append(stats.p95LatencyMs()).append(" / ")
+                .append(stats.p99LatencyMs()).append(" ms\n");
         if (tuner != null) {
             sb.append("Self-tune               : ON, ttlScale=")
                     .append(String.format(Locale.ROOT, "%.2f", tuner.ttlScale()))
@@ -280,10 +291,64 @@ public final class TelemetryEndpoints {
                 stats.requestsByClass(TrafficClass.ONE_SHOT));
         g(sb, "adaptcache_hit_ratio", stats.overallHitRatio());
         g(sb, "adaptcache_origin_offload_ratio", stats.originOffloadRatio());
+        g(sb, "adaptcache_latency_p50_ms", stats.p50LatencyMs());
+        g(sb, "adaptcache_latency_p95_ms", stats.p95LatencyMs());
+        g(sb, "adaptcache_latency_p99_ms", stats.p99LatencyMs());
         CostModel.Report cost = costModel.report(
                 stats.totalRequests(), stats.overallHitRatio());
         g(sb, "adaptcache_cost_savings_usd", cost.exactSavingsUsd());
         return sb.toString();
+    }
+
+    private String statsJsonPage() {
+        CostModel.Report cost = costModel.report(
+                stats.totalRequests(), stats.overallHitRatio());
+        StringBuilder sb = new StringBuilder(1024);
+        sb.append("{\n");
+        sb.append("  \"status\": \"OK\",\n");
+        sb.append("  \"nodeId\": \"").append(escapeJson(proxy.nodeId())).append("\",\n");
+        sb.append("  \"totalRequests\": ").append(stats.totalRequests()).append(",\n");
+        sb.append("  \"hits\": ").append(stats.totalHits()).append(",\n");
+        sb.append("  \"misses\": ").append(stats.totalMisses()).append(",\n");
+        sb.append("  \"staleServes\": ").append(stats.totalStaleServes()).append(",\n");
+        sb.append("  \"revalidations\": ").append(stats.totalRevalidations()).append(",\n");
+        sb.append("  \"peerHits\": ").append(stats.totalPeerHits()).append(",\n");
+        sb.append("  \"originErrors\": ").append(stats.totalOriginErrors()).append(",\n");
+        sb.append(String.format(Locale.ROOT,
+                "  \"hitRatio\": %.6f,%n", stats.overallHitRatio()));
+        sb.append(String.format(Locale.ROOT,
+                "  \"originOffloadRatio\": %.6f,%n", stats.originOffloadRatio()));
+        sb.append("  \"latencyMs\": {\n");
+        sb.append("    \"p50\": ").append(stats.p50LatencyMs()).append(",\n");
+        sb.append("    \"p95\": ").append(stats.p95LatencyMs()).append(",\n");
+        sb.append("    \"p99\": ").append(stats.p99LatencyMs()).append("\n");
+        sb.append("  },\n");
+        sb.append("  \"cache\": {\n");
+        sb.append("    \"entries\": ").append(cache.size()).append(",\n");
+        sb.append("    \"capacity\": ").append(cache.capacity()).append(",\n");
+        sb.append("    \"activeCapacity\": ").append(cache.activeCapacity()).append(",\n");
+        sb.append("    \"evictionPolicy\": \"")
+                .append(escapeJson(cache.evictionPolicyName())).append("\",\n");
+        sb.append("    \"admissionPolicy\": \"")
+                .append(escapeJson(cache.admissionPolicyName())).append("\",\n");
+        sb.append("    \"trackedKeys\": ").append(classifier.trackedKeys()).append("\n");
+        sb.append("  },\n");
+        sb.append("  \"requestsByClass\": {\n");
+        sb.append("    \"HOT\": ").append(stats.requestsByClass(TrafficClass.HOT)).append(",\n");
+        sb.append("    \"BURSTY\": ").append(stats.requestsByClass(TrafficClass.BURSTY)).append(",\n");
+        sb.append("    \"ONE_SHOT\": ").append(stats.requestsByClass(TrafficClass.ONE_SHOT)).append("\n");
+        sb.append("  },\n");
+        sb.append(String.format(Locale.ROOT,
+                "  \"costSavingsUsd\": %.6f%n", cost.exactSavingsUsd()));
+        sb.append("}\n");
+        return sb.toString();
+    }
+
+    private static String escapeJson(String s) {
+        if (s == null) {
+            return "";
+        }
+        return s.replace("\\", "\\\\").replace("\"", "\\\"");
     }
 
     private static void m(StringBuilder sb, String name, long value) {
