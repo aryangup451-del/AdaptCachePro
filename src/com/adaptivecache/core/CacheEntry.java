@@ -15,6 +15,7 @@ public final class CacheEntry {
 
     private final String key;
     private final long keyHash;
+    private volatile String requestUri;
 
     private volatile byte[] body;
     private volatile String etag;
@@ -69,6 +70,30 @@ public final class CacheEntry {
 
     public long getKeyHash() {
         return keyHash;
+    }
+
+    public String getRequestUri() {
+        return requestUri;
+    }
+
+    public void setRequestUri(String requestUri) {
+        this.requestUri = requestUri;
+    }
+
+    /**
+     * Resolves the upstream target path + query for background revalidation,
+     * falling back to stripping the HTTP method prefix from canonical keys.
+     */
+    public String resolveRequestUri() {
+        if (requestUri != null && !requestUri.isBlank()) {
+            return requestUri;
+        }
+        if (key == null || key.isBlank()) {
+            return "/";
+        }
+        int sp = key.indexOf(' ');
+        String raw = sp >= 0 ? key.substring(sp + 1).trim() : key.trim();
+        return raw.startsWith("/") ? raw : "/" + raw;
     }
 
     public byte[] getBody() {

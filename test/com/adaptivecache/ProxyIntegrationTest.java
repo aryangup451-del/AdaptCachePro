@@ -143,11 +143,11 @@ class ProxyIntegrationTest {
         assertTrue(stale.headers().firstValue("Cache-Control").orElse("")
                 .contains("stale-while-revalidate=30"));
 
-        // Give the async revalidation a moment to complete.
+        // Give the async revalidation a moment to complete and verify body refresh.
         Thread.sleep(800);
         HttpResponse<String> after = get("/bursty/swr-key-1");
-        assertNotEquals("ERROR", after.headers().firstValue("X-Cache")
-                .orElse("ERROR"));
+        assertEquals("HIT", after.headers().firstValue("X-Cache").orElse(""));
+        assertNotEquals(stale.body(), after.body());
     }
 
     @Test
@@ -232,5 +232,48 @@ class ProxyIntegrationTest {
                 proxy.stats().overallHitRatio()).exactSavingsUsd() > 0);
         assertTrue(proxy.stats().totalRequests() > 0);
         assertTrue(proxy.stats().overallHitRatio() > 0);
+    }
+
+    @Test
+    void staleIfErrorReturns503OnceWindowExpires() throws Exception {
+        // Dedicated proxy with 1s TTL, 0s SWR, and 1s stale-if-error window.
+        AdaptivePolicyEngine tightPolicy =
+                new AdaptivePolicyEngine(1, 1, 1, 0, 1);
+        ProxyServer shortProxy = new ProxyServer(0,
+                "http://localhost:" + origin.port(),
+                32, tightPolicy, new TrafficClassifier(),
+                new RequestStatsRegistry(100), new CostModel(), 1000).start();
+        try {
+            String base = "http://localhost:" + shortProxy.port();
+            HttpRequest prime = HttpRequest.newBuilder()
+                    .uri(URI.create(base + "/static/sie-expired-1"))
+                    .GET().build();
+            HttpResponse<String> first = client.send(prime,
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, first.statusCode());
+
+            // Wait past 1s TTL + 1s stale-if-error window.
+            Thread.sleep(2_300);
+            origin.chaos().applyMode(ChaosController.Mode.DOWN);
+            try {
+                HttpResponse<String> expired = client.send(prime,
+                        HttpResponse.BodyHandlers.ofString());
+                assertEquals(503, expired.statusCode());
+                assertEquals("ERROR",
+                        expired.headers().firstValue("X-Cache").orElse(""));
+            } finally {
+                origin.chaos().applyMode(ChaosController.Mode.CLEAN);
+            }
+        } finally {
+            shortProxy.stop();
+        }
+    }
+
+    @Test
+    void peerHopHeaderBypassesFurtherPeerForwarding() throws Exception {
+        HttpResponse<String> resp = get("/static/peer-hop-1",
+                ProxyServer.PEER_HOP_HEADER, "peer-node-a");
+        assertEquals(200, resp.statusCode());
+        assertEquals("MISS", resp.headers().firstValue("X-Cache").orElse(""));
     }
 }
