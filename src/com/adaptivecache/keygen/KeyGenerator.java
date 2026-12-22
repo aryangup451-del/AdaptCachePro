@@ -3,7 +3,10 @@ package com.adaptivecache.keygen;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
-import java.util.Arrays;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Locale;
 
 /**
  * Produces canonical, deterministic cache keys from HTTP method + URI.
@@ -61,15 +64,26 @@ public final class KeyGenerator {
 
         String scheme = parsed.getScheme();
         String host = parsed.getHost();
-        if (scheme != null && !scheme.isBlank()) {
-            sb.append(scheme.toLowerCase()).append("://");
+        String lowerScheme = (scheme != null && !scheme.isBlank())
+                ? scheme.toLowerCase(Locale.ROOT) : null;
+        if (lowerScheme != null) {
+            sb.append(lowerScheme).append("://");
         }
         if (host != null && !host.isBlank()) {
-            sb.append(host.toLowerCase());
+            sb.append(host.toLowerCase(Locale.ROOT));
+            int port = parsed.getPort();
+            if (port > 0 && !isDefaultPort(lowerScheme, port)) {
+                sb.append(':').append(port);
+            }
         }
         sb.append(normalizePath(parsed.getPath()));
         sb.append(normalizeQuery(parsed.getRawQuery()));
         return sb.toString();
+    }
+
+    private static boolean isDefaultPort(String lowerScheme, int port) {
+        return ("http".equals(lowerScheme) && port == 80)
+                || ("https".equals(lowerScheme) && port == 443);
     }
 
     /** Lower-case scheme/host, drop default ports, strip trailing slash. */
@@ -87,8 +101,23 @@ public final class KeyGenerator {
             return "";
         }
         String[] pairs = rawQuery.split("&");
-        Arrays.sort(pairs);
-        return "?" + String.join("&", pairs);
+        List<String> valid = new ArrayList<>(pairs.length);
+        for (String pair : pairs) {
+            if (pair == null || pair.isBlank()) {
+                continue;
+            }
+            int eq = pair.indexOf('=');
+            String name = eq >= 0 ? pair.substring(0, eq) : pair;
+            if (name.isBlank()) {
+                continue;
+            }
+            valid.add(pair);
+        }
+        if (valid.isEmpty()) {
+            return "";
+        }
+        Collections.sort(valid);
+        return "?" + String.join("&", valid);
     }
 
     private static String sanitizeRaw(String uri) {
