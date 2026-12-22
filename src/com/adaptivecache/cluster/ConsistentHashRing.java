@@ -14,6 +14,15 @@ import java.util.TreeMap;
  */
 public final class ConsistentHashRing {
 
+    private static final ThreadLocal<MessageDigest> SHA256 =
+            ThreadLocal.withInitial(() -> {
+                try {
+                    return MessageDigest.getInstance("SHA-256");
+                } catch (NoSuchAlgorithmException e) {
+                    throw new IllegalStateException("SHA-256 unavailable", e);
+                }
+            });
+
     private final SortedMap<Long, String> ring = new TreeMap<>();
     private final int replicas;
 
@@ -32,7 +41,7 @@ public final class ConsistentHashRing {
 
     public synchronized void removeNode(String node) {
         for (int i = 0; i < replicas; i++) {
-            ring.remove(hash(node + "#" + i));
+            ring.remove(hash(node + "#" + i), node);
         }
     }
 
@@ -56,16 +65,13 @@ public final class ConsistentHashRing {
     }
 
     static long hash(String s) {
-        try {
-            MessageDigest md = MessageDigest.getInstance("SHA-256");
-            byte[] d = md.digest(s.getBytes(StandardCharsets.UTF_8));
-            long h = 0;
-            for (int i = 0; i < 8; i++) {
-                h = (h << 8) | (d[i] & 0xffL);
-            }
-            return h & Long.MAX_VALUE;
-        } catch (NoSuchAlgorithmException e) {
-            return s.hashCode() & 0x7fffffffL;
+        MessageDigest md = SHA256.get();
+        md.reset();
+        byte[] d = md.digest(s.getBytes(StandardCharsets.UTF_8));
+        long h = 0;
+        for (int i = 0; i < 8; i++) {
+            h = (h << 8) | (d[i] & 0xffL);
         }
+        return h & Long.MAX_VALUE;
     }
 }
