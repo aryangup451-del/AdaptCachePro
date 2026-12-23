@@ -1,254 +1,164 @@
 # AdaptCache Pro
 
+[![Build and Publish Container Image](https://github.com/aryangup451-del/AdaptCachePro/actions/workflows/deploy.yml/badge.svg)](https://github.com/aryangup451-del/AdaptCachePro/actions/workflows/deploy.yml)
+[![Java 21](https://img.shields.io/badge/Java-21%20(Virtual%20Threads)-ED8B00?logo=openjdk&logoColor=white)](https://openjdk.org/projects/jdk/21/)
+[![Zero Dependencies](https://img.shields.io/badge/Runtime%20Deps-Zero%20(100%25%20JDK)-22c55e)](#highlights)
+[![Tests](https://img.shields.io/badge/JUnit%205-95%20Passing-25A162?logo=junit5&logoColor=white)](#tests)
 [![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/aryangup451-del/AdaptCachePro)
-[![Build and Publish](https://github.com/aryangup451-del/AdaptCachePro/actions/workflows/deploy.yml/badge.svg)](https://github.com/aryangup451-del/AdaptCachePro/actions/workflows/deploy.yml)
 
-**An Intelligent Adaptive HTTP Cache &amp; Reverse Proxy for High-Concurrency
-Cloud Systems**
+**Zero-dependency Java 21 adaptive HTTP reverse proxy &amp; distributed cache engineered with virtual threads, custom lock-guarded priority-LRU/CACS eviction, RFC 5861 resilience, and real-time workload classification.**
 
-AdaptCache Pro is a zero-dependency **Java 21** reverse proxy that classifies
-live traffic into three workload profiles — **Hot**, **Bursty**, and
-**One-Shot** — using real-time statistical profiling (frequency λ and
-inter-arrival variance σ² over bounded rolling ring buffers), then applies
-differentiated TTLs, RFC 5861 *Stale-While-Revalidate*, RFC 7232 conditional
-revalidation, and a quantifiable cloud-cost model.
-
-> EDI-1 MSE Review — Group 04 (Div CS-B), Vishwakarma Institute of Technology,
-> Pune. See `PLAN.md` for the full RALPLAN-DR design document and
-> `AdaptCache_Pro_MSE_Review.pptx` for the project deck.
+AdaptCache Pro sits in front of upstream services and profiles every cache key's request stream over bounded circular ring buffers — computing rolling arrival rate (`λ`) and inter-arrival coefficient of variation (`CV = σ / μ`) in `O(1)` space to classify keys dynamically into **Hot**, **Bursty**, or **One-Shot** traffic and mutate TTL, background refresh, *Stale-While-Revalidate*, and eviction priority on the fly.
 
 ---
 
-## Table of Contents
+## Quick Start (3 Commands)
 
-- [Highlights](#highlights)
-- [Quick Start](#quick-start)
-- [Architecture](#architecture)
-- [Adaptive Policy](#adaptive-policy)
-- [HTTP Semantics](#http-semantics)
-- [Chaos Engineering](#chaos-engineering)
-- [Telemetry &amp; Cost Model](#telemetry--cost-model)
-- [Benchmarks](#benchmarks)
-- [Tests](#tests)
-- [Research Extensions](#research-extensions)
-- [Configuration](#configuration)
-- [Project Layout](#project-layout)
+### Option A — Docker Compose (Containerized Proxy + Origin)
+```bash
+git clone https://github.com/aryangup451-del/AdaptCachePro.git
+cd AdaptCachePro
+docker compose -f deploy/docker-compose.yml up --build
+```
+
+### Option B — Local JDK 21 (Zero External Libraries)
+```bash
+./scripts/fetch-libs.sh              # one-time: downloads dev-only JUnit 5 & JMH jars
+./scripts/run.sh                     # starts Origin (:9000) + Adaptive Proxy (:8080)
+./scripts/workload.sh 3000 100 64    # drives 3,000 Zipfian requests across 64 concurrent clients
+```
+
+Inspect live cache decisions, rolling `p50`/`p95`/`p99` latencies, and cloud cost savings:
+```bash
+curl -i http://localhost:8080/hot/item-1     # X-Cache: MISS -> HIT, X-Traffic-Class: HOT
+curl http://localhost:8080/_stats.json       # structured JSON telemetry + latency percentiles
+curl http://localhost:8080/metrics           # Prometheus scrape endpoint
+```
 
 ---
 
-## Highlights
+## System Architecture
 
-| Capability | Implementation |
+```mermaid
+flowchart LR
+    C["Concurrent Clients"] --> P["ProxyServer :8080<br/>(Java 21 Virtual Threads)"]
+    P --> KG["KeyGenerator<br/>(Canonical 64-bit FNV-1a)"]
+    P --> TC["TrafficClassifier<br/>(Per-Key RingBuffer: λ, σ²)"]
+    TC --> APE["AdaptivePolicyEngine<br/>(Dynamic TTL / SWR / Priority)"]
+    P --> LRU["LRUCache + EvictionPolicy<br/>(Priority-LRU / LFU / CACS + TinyLFU)"]
+    P -->|Cache Miss / Async SWR| RING["ConsistentHashRing<br/>(Virtual-Node Peer Sharding)"]
+    RING -->|Peer Forward / Hop Guard| PEER["Cluster Peer Proxy"]
+    RING -->|Owner Fetch / ETag 304| O["OriginServer :9000<br/>(+ ChaosController Faults)"]
+    P --> TEL["TelemetryEndpoints<br/>(/stats, /_stats.json, /metrics)"]
+```
+
+### Core Engineering Highlights
+
+| Subsystem | Implementation Details |
 |---|---|
-| Concurrency | Java 21 Virtual Threads (`Executors.newVirtualThreadPerTaskExecutor()`) — one virtual thread per request |
-| Cache engine | `ConcurrentHashMap` + custom `DoublyLinkedList`, guarded by `ReentrantReadWriteLock`; O(1) LRU with priority-aware eviction |
-| Key generation | Canonical 64-bit FNV-1a hash from method + URI (query-order invariant) |
-| Classification | Per-key circular `RingBuffer` → λ (req/min) + σ² (inter-arrival variance) → Hot / Bursty / One-Shot |
-| Adaptive policy | TTL 300s / 60s / 10s; SWR only for bursty keys; background refresh for hot keys |
-| Resilience | RFC 5861 `stale-while-revalidate` + `stale-if-error`; ETag / If-None-Match → 304 |
-| Chaos | Origin fault injection: latency, 5xx failure rate, connection drops (admin API) |
-| Telemetry | `/stats` (human), `/_stats.json` (JSON API), `/metrics` (Prometheus format with rolling `p50`/`p95`/`p99` latency), `/_health` |
-| Cost model | Exact per-serve savings + deck's aggregate formula |
-| Workload | Zipfian popularity × Poisson arrivals synthetic client |
-| Zero runtime deps | 100% JDK standard library (JUnit/JMH jars are dev-time only) |
+| **Concurrency Model** | `Executors.newVirtualThreadPerTaskExecutor()` — dedicated lightweight Java 21 virtual thread per HTTP exchange without thread-pool starvation. |
+| **Storage &amp; Eviction** | Hand-built `ConcurrentHashMap` + intrusive `DoublyLinkedList` guarded by `ReentrantReadWriteLock`; pluggable **Priority-LRU**, **LFU**, and **CACS** eviction with **TinyLFU** admission filtering and eager eviction on live capacity shrink. |
+| **Canonical Cache Keys** | 64-bit FNV-1a hashing over normalized HTTP method, scheme, host, custom non-default ports (`80`/`443` stripped), path, and sorted non-empty query parameters. |
+| **Statistical Classifier** | Per-key bounded `RingBuffer` tracking rolling req/min (`λ`) and inter-arrival variance (`σ²`) to promote/demote keys across `HOT`, `BURSTY`, and `ONE_SHOT`. |
+| **RFC 5861 &amp; 7232 Semantics** | Async background `stale-while-revalidate` refresh, bounded `stale-if-error` origin-outage fallback (`Warning: 111`, `503` post-window), and `If-None-Match` → `304 Not Modified` revalidation. |
+| **Cluster Sharding** | Thread-local `SHA-256` virtual-node `ConsistentHashRing` with collision-safe node removal and `X-AdaptCache-Peer-Hop` forwarding loop protection. |
+| **Lock-Free Telemetry** | Power-of-two atomic ring buffers computing rolling `p50` / `p95` / `p99` latencies, exposed via `/stats`, `/_stats.json`, and Prometheus `/metrics`. |
 
-## Quick Start
+---
 
-```bash
-# one-time: fetch dev-time jars (JUnit + JMH)
-./scripts/fetch-libs.sh
+## Adaptive Traffic Policy
 
-# start origin (:9000) + proxy (:8080)
-./scripts/run.sh
-```
-
-Then, in another terminal:
-
-```bash
-curl http://localhost:8080/hot/item-1      # first time:  X-Cache: MISS
-curl http://localhost:8080/hot/item-1      # second time: X-Cache: HIT
-
-# synthetic load
-./scripts/workload.sh 3000 100 64
-
-# telemetry
-curl http://localhost:8080/stats
-curl http://localhost:8080/_stats.json
-curl http://localhost:8080/metrics
-```
-
-## Architecture
-
-```
-Clients ──► ProxyServer :8080 (virtual threads) ──► OriginServer :9000
-               │                                        │
-               ├─ KeyGenerator (64-bit FNV-1a)          ├─ per-path JSON content
-               ├─ LRUCache (CHM + DLL + RWLock)         ├─ ETag / If-None-Match
-               ├─ TrafficClassifier (RingBuffers)       └─ ChaosController
-               ├─ AdaptivePolicyEngine                    (latency/5xx/drop)
-               ├─ CostModel + RequestStatsRegistry
-               └─ TelemetryEndpoints (/stats /metrics)
-```
-
-**Per-request pipeline** (deck slide 6):
-
-1. **Interception** — canonical 64-bit key; cache lookup
-2. **Profiling** — rolling-window λ + σ² per key
-3. **Adaptive policy** — TTL / SWR / priority mutation on class transitions
-4. **Feedback** — stats, cost accounting, Prometheus telemetry
-
-## Adaptive Policy
-
-| Profile | Detection | TTL | SWR | Retention |
+| Traffic Class | Online Detection Rule | Assigned TTL | Stale-While-Revalidate | Eviction Priority |
 |---|---|---|---|---|
-| **HOT** | steady &amp; frequent (low σ²) | 300 s | — (background async revalidation) | priority 3 |
-| **BURSTY** | high inter-arrival variance (CV ≥ 0.8) | 60 s | 60 s (RFC 5861) | priority 2 |
-| **ONE_SHOT** | frequency ≤ 2 | 10 s | — | priority 1 (evicted first) |
+| **HOT** | High `λ`, low inter-arrival variance (`CV < 0.8`) | `300 s` | Proactive async refresh before expiry | **Priority 3** (protected from scan pollution) |
+| **BURSTY** | Spiky/clustered arrivals (`CV ≥ 0.8`) | `60 s` | `60 s` (RFC 5861 non-blocking stale serve) | **Priority 2** |
+| **ONE_SHOT** | `≤ 2` observations in rolling window | `10 s` | None | **Priority 1** (first eviction victim) |
 
-Eviction is **priority-aware**: when the cache is full, the eviction scan
-picks a lowest-priority victim near the LRU end instead of blindly ejecting
-the LRU head — hot items survive one-shot scans (no cache thrashing).
+When the cache reaches capacity, victim selection scans near the LRU tail for the lowest-priority entry rather than blindly evicting the LRU head — preventing a sudden flood of one-shot scan URLs from thrashing resident hot keys.
 
-## HTTP Semantics
+---
 
-| Header | Meaning |
-|---|---|
-| `X-Cache: MISS / HIT / STALE / REVALIDATED / BYPASS / ERROR` | cache disposition |
-| `X-Traffic-Class: HOT / BURSTY / ONE_SHOT` | live classification |
-| `Cache-Control: public, max-age=N, stale-while-revalidate=60, stale-if-error=3600` | adaptive freshness |
-| `Warning: 110` | response is stale (SWR) |
-| `Warning: 111` | revalidation failed; stale served (stale-if-error) |
-| `Age` | seconds since entry was stored |
-| `ETag` / `If-None-Match` | RFC 7232 conditional revalidation (304 without body transfer) |
+## Benchmarks &amp; Policy Evaluation
 
-## Chaos Engineering
+Deterministic head-to-head evaluation (`./scripts/eval.sh 64 20000 500` — **20,000 Zipfian requests**, **500 distinct keys**, tight **64-entry cache capacity** = 12.8% working-set footprint):
 
-Origin exposes an admin endpoint:
+| Policy | Hit Ratio | Origin Requests Avoided | Tail Latency Behavior | Key Takeaway |
+|---|---|---|---|---|
+| **No-Cache Baseline** | `0.0%` | `0 / 20,000` | Bound by upstream RTT &amp; 5xx spikes | 100% origin compute &amp; egress cost |
+| **Standard Priority-LRU** | `61.4%` | `12,280 / 20,000` | Sub-ms hits; scan spikes evict warm keys | Protects `HOT` keys over `ONE_SHOT` scans |
+| **TinyLFU + LRU** | `61.4%` | `12,280 / 20,000` | Rejects one-hit wonders at admission gate | Prevents cache pollution on skewed streams |
+| **CACS (Context-Aware)** | `62.2%` | `12,440 / 20,000` | Prioritizes high-latency &amp; predicted keys | `+0.8 pp` over LRU via 6-signal composite score |
+| **Pure LFU** | `65.2%` | `13,040 / 20,000` | Highest stationary Zipfian hit rate | Optimal on static popularity; slower to adapt on regime shifts |
+
+Run JMH hot-path microbenchmarks (`KeyGenerator`, `LRUCache`, `TrafficClassifier`) locally:
+```bash
+./scripts/bench.sh
+```
+
+---
+
+## Chaos Engineering &amp; Fault Injection
+
+Origin exposes a live fault-injection API (`ChaosController`) to verify proxy resilience under upstream brownouts and outages:
 
 ```bash
-curl -X POST http://localhost:9000/_chaos --data "mode=DEGRADED"   # 150ms latency, 25% 5xx, 5% drops
-curl -X POST http://localhost:9000/_chaos --data "mode=DOWN"       # 100% 5xx
-curl -X POST http://localhost:9000/_chaos --data "mode=CLEAN"      # restore
-curl -X POST http://localhost:9000/_chaos --data "latencyMs=500&failRate=0.3&dropRate=0.05"
-curl http://localhost:9000/_chaos                                  # status JSON
+curl -X POST http://localhost:9000/_chaos --data "mode=DEGRADED"   # +150ms latency, 25% 5xx, 5% drops
+curl -X POST http://localhost:9000/_chaos --data "mode=DOWN"       # 100% upstream 5xx outage
+curl -X POST http://localhost:9000/_chaos --data "mode=CLEAN"      # restore normal origin operation
 ```
 
-Behaviour under failure:
+- **Cached key within `stale-if-error` window (`3600s` default):** Proxy serves `200 OK` stale payload with `Warning: 111 - "Revalidation Failed"`.
+- **Expired beyond `stale-if-error` window or uncached key:** Proxy fails fast with `503 Service Unavailable` + `Retry-After`.
 
-- Origin down + **cached key** → `200` stale response (`Warning: 111`)
-- Origin down + **unknown key** → `503` + `Retry-After`
-- Origin slow → cache keeps serving fresh hits at full speed
-
-## Telemetry &amp; Cost Model
-
-`/metrics` exposes Prometheus counters/gauges:
-
-```
-adaptcache_total_requests 3000
-adaptcache_cache_hits 2820
-adaptcache_cache_misses 180
-adaptcache_stale_serves 5
-adaptcache_origin_errors 2
-adaptcache_hit_ratio 0.94
-adaptcache_cost_savings_usd 0.037
-adaptcache_requests_by_class_hot ...
-```
-
-`/stats` adds the financial view:
-
-- **Exact savings** — per cache-serve: avoided origin compute
-  (`$0.00002`/req) + avoided egress (`$0.08/GB` × body size)
-- **Aggregate formula** (deck slide 8):
-  `Cost Saved = (Total Requests × Hit Ratio) × (Cost_Compute + Cost_Egress)`
-- **Savings vs no-cache** — exact savings as % of a no-cache baseline
-
-## Benchmarks
-
-JMH microbenchmarks for the hot paths (cache hit/miss/eviction, key
-generation, classifier):
-
-```bash
-./scripts/bench.sh          # default benchmark set
-```
+---
 
 ## Tests
 
-56 JUnit 5 tests: unit (keygen, LRU, ring buffer, classifier, policy, chaos,
-cost model) + full integration (miss→hit, 304 revalidation, adaptive
-classification, SWR stale serve, stale-if-error, chaos, telemetry, 404
-passthrough).
+**95 JUnit 5 tests across 21 test suites**, compiled strictly with `javac --release 21 -Xlint:all` — covering canonical port/query hashing, concurrent LRU &amp; eager capacity shrinking, ring-buffer variance math, workload classification transitions, CACS/LFU/TinyLFU eviction, consistent-hash ring remapping, EWMA predictive warming, rolling `p50`/`p95`/`p99` JSON/Prometheus telemetry, and end-to-end HTTP proxy + chaos integration:
 
 ```bash
-./scripts/test.sh
+./scripts/test.sh                                              # Linux / macOS
+powershell -ExecutionPolicy Bypass -File .\scripts\test.ps1    # Windows PowerShell
 ```
+
+---
 
 ## Configuration
 
-All tunables live in `AdaptCacheConfig` and are overridable via environment
-variables:
+All runtime parameters are defined in `AdaptCacheConfig` and overridable via environment variables:
 
-| Env var | Default | Meaning |
+| Environment Variable | Default | Description |
 |---|---|---|
-| `PROXY_PORT` / `ORIGIN_PORT` | 8080 / 9000 | listen ports |
-| `CACHE_CAPACITY` | 1024 | max cache entries |
-| `OBSERVATION_WINDOW_MS` | 60000 | classification window |
-| `RING_BUFFER_CAPACITY` | 256 | samples per key (memory cap) |
-| `BURSTY_CV_THRESHOLD` | 0.8 | variance threshold |
-| `HOT_TTL_SECONDS` / `BURSTY_TTL_SECONDS` / `ONE_SHOT_TTL_SECONDS` | 300/60/10 | adaptive TTLs |
-| `BURSTY_SWR_SECONDS` | 60 | RFC 5861 SWR window |
-| `STALE_IF_ERROR_SECONDS` | 3600 | RFC 5861 stale-if-error |
-| `EGRESS_COST_PER_GB` | 0.08 | cloud egress price |
-| `ORIGIN_COMPUTE_COST_PER_REQUEST` | 0.00002 | origin compute price |
+| `PROXY_PORT` / `ORIGIN_PORT` | `8080` / `9000` | Proxy and built-in origin listen ports |
+| `CACHE_CAPACITY` | `1024` | Maximum resident cache entries |
+| `EVICTION_POLICY` | `priority-lru` | `priority-lru` \| `lfu` \| `cacs` |
+| `ADMISSION_POLICY` | `always` | `always` \| `tinylfu` |
+| `OBSERVATION_WINDOW_MS` | `60000` | Rolling traffic classification window |
+| `BURSTY_CV_THRESHOLD` | `0.8` | Coefficient-of-variation threshold for `BURSTY` traffic |
+| `HOT_TTL_SECONDS` / `BURSTY_TTL_SECONDS` / `ONE_SHOT_TTL_SECONDS` | `300` / `60` / `10` | Per-class adaptive TTLs |
+| `BURSTY_SWR_SECONDS` / `STALE_IF_ERROR_SECONDS` | `60` / `3600` | RFC 5861 `stale-while-revalidate` and `stale-if-error` windows |
+| `SELF_TUNING_ENABLED` | `false` | Autonomous closed-loop TTL/capacity controller targeting hit-ratio goals |
 
-## Research Extensions
-
-Post-MSE research track (see `PLAN.md` Part 2). All extensions are
-zero-dependency, env-configurable, and covered by tests.
-
-| # | Extension | What it does | Try it |
-|---|---|---|---|
-| 1 | **CACS eviction** | Novel Context-Aware Cache Scoring: `0.25·freq + 0.20·recency + 0.20·latency + 0.15·prediction + 0.10·size + 0.10·stability`. Pluggable with LFU and priority-LRU; TinyLFU admission filter | `EVICTION_POLICY=cacs ./scripts/run.sh`, `./scripts/eval.sh` |
-| 3 | **Multi-level cache** | L1 edge → L2 regional → origin chaining; each level classifies independently | `./scripts/multilevel.sh` |
-| 5 | **Self-tuning** | Background loop steers TTL/SWR scales + active capacity toward a hit-ratio target | `SELF_TUNING_ENABLED=true ./scripts/run.sh` |
-| 6 | **Predictive warming** | EWMA demand predictor + top-K pre-fetch on boot and via `POST /_warm` | `curl -X POST localhost:8080/_warm` |
-| 7 | **Explainability** | Per-entry retention reasons | `curl "localhost:8080/_explain?path=/hot/item-1"` |
-| 8 | **Distributed cluster** | Consistent-hash sharding across proxy peers + Docker/K8s manifests in `deploy/` | `./scripts/cluster.sh` |
-| 9 | **Green computing** | CPU/JMX energy (J) + CO₂ estimates in `/metrics` and `/stats` | `curl localhost:8080/metrics \| grep -E "energy\|co2\|cpu"` |
-| 10 | **Rigorous eval** | Deterministic Zipfian head-to-head (hit ratio, avg/p50/p95, backend reqs) → `docs/eval-results.md` | `./scripts/eval.sh [cap] [N] [K]` |
-
-Latest offline result (capacity 64, 20k reqs, 500 keys):
-LFU 65.2% > CACS 62.2% > priority-LRU 61.4% ≈ TinyLFU+LRU 61.4%.
-LFU wins on pure Zipfian (frequency matches popularity); CACS gains
-+0.7pp over LRU from latency/prediction/stability signals.
+---
 
 ## Project Layout
 
-```
+```text
 src/com/adaptivecache/
-├── Main.java                  entry point (server | origin | proxy | workload | eval)
-├── config/AdaptCacheConfig.java
-├── core/                      CacheNode, DoublyLinkedList, CacheEntry, LRUCache
-├── keygen/KeyGenerator.java   64-bit canonical keys (FNV-1a)
-├── classifier/                TrafficClass, RingBuffer, TrafficClassifier
-├── policy/                    AdaptivePolicyEngine + EvictionPolicy
-│                              (PriorityAwareLru, Lfu, Cacs) + AdmissionPolicy
-│                              (Always, TinyLfu)
-├── predict/EwmaPredictor.java demand forecaster
-├── tuning/SelfTuningController.java
-├── warming/WarmingScheduler.java
-├── explain/DecisionExplainer.java
-├── green/EnergyMonitor.java
-├── cluster/ConsistentHashRing.java
-├── eval/EvaluationHarness.java
-├── proxy/ProxyServer.java     the 4-phase pipeline (+peer forwarding)
-├── origin/                    OriginServer, ChaosController
-├── stats/                     RequestStats, RequestStatsRegistry, CostModel
-├── telemetry/TelemetryEndpoints.java  (/stats /metrics /_explain /_warm)
-└── workload/                  WorkloadGenerator, ZipfianGenerator
-test/com/adaptivecache/        JUnit 5 suite (87 tests)
-bench/com/adaptivecache/       JMH benchmarks
-scripts/                       build / run / test / workload / bench / demo /
-                               fetch-libs / eval / cluster / multilevel
-deploy/                        Dockerfile, docker-compose.yml, K8s manifests
-docs/                          demo evidence + eval-results.md
+├── Main.java                        # CLI entrypoint (server | origin | proxy | workload | eval)
+├── config/AdaptCacheConfig.java     # Env-driven runtime configuration
+├── core/                            # KeyGenerator (64-bit FNV-1a), CacheEntry, CacheNode, DoublyLinkedList
+├── cache/LRUCache.java              # RWLock-guarded O(1) cache with pluggable eviction & admission
+├── classifier/                      # RingBuffer, TrafficClass, TrafficClassifier (λ, σ²)
+├── policy/                          # AdaptivePolicyEngine + PriorityAwareLru / Lfu / Cacs / TinyLfu
+├── cluster/ConsistentHashRing.java  # Virtual-node SHA-256 ring for distributed proxy peers
+├── predict/ & warming/ & tuning/    # EWMA demand predictor, top-K warmer, self-tuning controller
+├── explain/ & green/                # Per-key retention explainer (/_explain) & JMX energy/CO2 monitor
+├── proxy/ProxyServer.java           # Virtual-thread HTTP reverse proxy & peer hop forwarding
+├── origin/                          # Built-in OriginServer + ChaosController fault injection
+├── stats/ & telemetry/              # Lock-free latency percentiles, CostModel, /stats, /_stats.json, /metrics
+└── eval/ & workload/                # Deterministic Zipfian benchmark harness & synthetic load client
+test/com/adaptivecache/              # 95 JUnit 5 unit & end-to-end integration tests
+bench/com/adaptivecache/             # JMH hot-path microbenchmarks
+deploy/                              # Multi-stage Dockerfile (-Xlint:all), docker-compose.yml, K8s manifests
 ```
